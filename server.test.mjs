@@ -1,0 +1,21 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {createApp,cookieCodec} from './server.mjs';
+const user={id:'11111111-1111-4111-8111-111111111111',email:'tester@example.com',email_confirmed_at:'2026-01-01'};
+const session={access_token:'valid-token',refresh_token:'valid-refresh',expires_at:Math.floor(Date.now()/1000)+3600};
+async function setup(t){
+ let calls=0;
+ const c={auth:{signInWithPassword:async b=>{calls++;return b.password==='correct-test-password'?{data:{session,user},error:null}:{data:{},error:new Error('bad')}},getUser:async token=>token==='valid-token'?{data:{user},error:null}:{data:{},error:new Error('bad')},refreshSession:async()=>({data:{session},error:null}),setSession:async()=>({error:null}),signOut:async()=>({error:null}),resetPasswordForEmail:async()=>({error:null})}};
+ const config={origin:'https://portal.example',secret:'test-secret-not-for-production-123456789',supabaseUrl:'https://example.supabase.co',supabaseKey:'test-key',allowedEmails:['tester@example.com']};
+ const server=http.createServer(createApp(config,{clientFactory:()=>c}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
+ const request=(path,options={})=>fetch('http://127.0.0.1:'+server.address().port+path,{redirect:'manual',...options});
+ const login=async()=>{const r=await request('/auth/login',{method:'POST',headers:{origin:config.origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({email:user.email,password:'correct-test-password'})});return{r,cookie:r.headers.getSetCookie()[0].split(';')[0]}};
+ return{request,login,calls:()=>calls,config};
+}
+test('anonymous users cannot read portal, price or source files',async t=>{const {request}=await setup(t);for(const path of ['/','/sistemas/precos','/views/precos.html','/../server.mjs']){const r=await request(path);assert.equal(r.status,303);assert.equal(r.headers.get('location'),'/login');assert.doesNotMatch(await r.text(),/Calculadora|const defaults/)}assert.equal((await request('/healthz')).status,200)});
+test('login rejects cross-origin requests and unapproved emails',async t=>{const s=await setup(t);const post=(origin,email)=>s.request('/auth/login',{method:'POST',headers:{origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({email,password:'correct-test-password'})});assert.equal((await post('https://evil.example',user.email)).status,403);assert.equal((await post(s.config.origin,'unapproved@example.com')).status,401);assert.equal(s.calls(),0)});
+test('approved login provides protected routes and secure cookie',async t=>{const s=await setup(t),{r,cookie}=await s.login();assert.equal(r.status,303);assert.match(r.headers.getSetCookie()[0],/HttpOnly/);assert.match(r.headers.getSetCookie()[0],/Secure/);assert.match(r.headers.getSetCookie()[0],/SameSite=Lax/);assert.doesNotMatch(cookie,/valid-token|valid-refresh/);const p=await s.request('/sistemas/precos',{headers:{cookie}});assert.equal(p.status,200);assert.match(await p.text(),/Calculadora de preços/);const h=await s.request('/',{headers:{cookie}});const html=await h.text();assert.match(html,/\/sistemas\/precos/);assert.doesNotMatch(html,/\{\{USER_ID\}\}|\{\{EMAIL\}\}/);assert.equal(h.headers.get('cache-control'),'no-store')});
+test('forged and expired cookies are rejected',async t=>{const s=await setup(t);for(const value of ['invalid',cookieCodec(s.config.secret).seal({...session,until:Date.now()-1})])assert.equal((await s.request('/',{headers:{cookie:'cia_session='+value}})).status,303)});
+test('logout clears browser credentials',async t=>{const s=await setup(t),{cookie}=await s.login();const r=await s.request('/auth/logout',{method:'POST',headers:{cookie,origin:s.config.origin}});assert.equal(r.status,303);assert.match(r.headers.getSetCookie()[0],/Max-Age=0/)});
+test('recovery token must be verified by provider',async t=>{const s=await setup(t);const r=await s.request('/auth/recovery-session',{method:'POST',headers:{origin:s.config.origin,'content-type':'application/json'},body:JSON.stringify({access_token:'forged',refresh_token:'forged'})});assert.equal(r.status,401);assert.equal(r.headers.get('set-cookie'),null)});
