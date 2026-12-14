@@ -15,6 +15,9 @@ const recovery=(message='')=>page('Recuperar acesso',`<h2>Recuperar acesso</h2><
 const newPassword=(message='')=>page('Definir senha',`<h2>Defina sua senha</h2>${message?`<p class="error" role="alert">${esc(message)}</p>`:''}<form method="post" action="/auth/password"><label>Nova senha<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><label>Confirme a nova senha<input name="confirmation" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><p class="muted">Use pelo menos 8 caracteres.</p><button>Salvar senha</button></form>`);
 const callback=page('Validando recuperação',`<h2>Validando seu acesso</h2><p id="status" role="status">Aguarde um instante.</p><script>(async()=>{const p=new URLSearchParams(location.hash.slice(1));history.replaceState(null,'','/recuperar');if(p.get('type')!=='recovery'||!p.get('access_token')||!p.get('refresh_token')){document.getElementById('status').textContent='Este link é inválido ou expirou. Solicite outro em Esqueci minha senha.';return}try{const r=await fetch('/auth/recovery-session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_token:p.get('access_token'),refresh_token:p.get('refresh_token')})});if(r.ok)location.replace('/nova-senha');else document.getElementById('status').textContent='Link inválido ou expirado. Solicite uma nova recuperação.'}catch{document.getElementById('status').textContent='Não foi possível validar. Tente solicitar um novo link.'}})();</script>`);
 
+
+const adminPassword=(email,message='')=>page('Administrar acesso',`<h2>Redefinir senha</h2><p class="muted">Conta: ${esc(email)}</p>${message?`<p class="error" role="status">${esc(message)}</p>`:''}<form method="post" action="/administracao/keity"><label>Sua senha de administrador<input name="adminPassword" type="password" autocomplete="current-password" required maxlength="256"></label><label>Nova senha da colaboradora<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><label>Confirme a nova senha<input name="confirmation" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><p class="muted">Use de 8 a 128 caracteres. A alteração não depende de envio de e-mail.</p><button>Redefinir senha</button></form><p><a href="/">Voltar ao ecossistema</a></p>`);
+
 export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
  const {origin,secret,supabaseUrl,supabaseKey}=config;
  if(!secret||secret.length<32||!origin||!supabaseUrl||!supabaseKey)throw Error('Configuração de autenticação incompleta.');
@@ -84,11 +87,28 @@ export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
     }
    }
    const a=await user(req,res);if(!a)return redirect(res,'/login');
+
+   if(path==='/administracao/keity'){
+    if(!config.adminUserId||a.u.id!==config.adminUserId||!config.resetEmail)return send(res,403,page('Acesso restrito','<h2>Acesso restrito</h2>'));
+    if(req.method==='GET')return send(res,200,adminPassword(config.resetEmail));
+    if(req.method!=='POST')return send(res,405,'Método não permitido.');
+    if(!limit('admin-reset:'+a.u.id))return send(res,429,adminPassword(config.resetEmail,'Aguarde 15 minutos antes de tentar novamente.'));
+    const b=await body(req);
+    if(typeof b.password!=='string'||b.password.length<8||b.password.length>128||b.password!==b.confirmation)return send(res,400,adminPassword(config.resetEmail,'As novas senhas devem ser iguais e ter de 8 a 128 caracteres.'));
+    if(typeof b.adminPassword!=='string'||!b.adminPassword||b.adminPassword.length>256)return send(res,400,adminPassword(config.resetEmail,'Informe sua senha de administrador.'));
+    const reauth=await client().auth.signInWithPassword({email:a.u.email,password:b.adminPassword});
+    if(reauth.error||reauth.data?.user?.id!==config.adminUserId||!reauth.data?.session)return send(res,401,adminPassword(config.resetEmail,'Não foi possível confirmar sua senha de administrador.'));
+    const response=await fetchImpl(supabaseUrl+'/functions/v1/cia-conecta-keity-password',{method:'POST',headers:{apikey:supabaseKey,Authorization:'Bearer '+reauth.data.session.access_token,'Content-Type':'application/json'},body:JSON.stringify({email:config.resetEmail,password:b.password}),signal:AbortSignal.timeout(15000)});
+    if(!response.ok)return send(res,503,adminPassword(config.resetEmail,'A redefinição não foi confirmada. Nenhuma nova senha será exibida. Solicite auxílio à administração.'));
+    const result=await response.json();
+    if(result.success!==true)return send(res,503,adminPassword(config.resetEmail,'Não foi possível confirmar a alteração.'));
+    return send(res,200,page('Senha atualizada','<h2>Senha atualizada</h2><p>A nova senha da colaboradora foi salva. Entregue-a por um canal de confiança.</p><p><a href="/">Voltar ao ecossistema</a></p>'));
+   }
    if(req.method==='POST'&&path==='/auth/logout'){
     try{await a.c.auth.setSession({access_token:a.s.access_token,refresh_token:a.s.refresh_token});await a.c.auth.signOut({scope:'local'})}finally{clear(res);clear(res,'cia_recovery')}return redirect(res,'/login');
    }
    if(req.method==='GET'&&(path==='/'||path==='/sistemas/precos')){
-    const view=path==='/'?portal:price;return send(res,200,view.replaceAll('{{EMAIL}}',esc(a.u.email)).replaceAll('{{USER_ID}}',esc(a.u.id)));
+    const view=path==='/'?portal:price;return send(res,200,(path==='/'&&config.adminUserId===a.u.id?view.replace('</header>','<a href="/administracao/keity">Administrar acesso</a></header>'):view).replaceAll('{{EMAIL}}',esc(a.u.email)).replaceAll('{{USER_ID}}',esc(a.u.id)));
    }
    return send(res,404,page('Página não encontrada','<h2>Página não encontrada</h2><p><a href="/">Voltar ao ecossistema</a></p>'));
   }catch(e){if(!res.headersSent)return send(res,503,page('Tente novamente','<h2>Não foi possível concluir</h2><p>Tente novamente em instantes. Nenhuma senha foi alterada nesta solicitação.</p>'));res.end()}
@@ -96,7 +116,7 @@ export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)){
  const port=Number(process.env.PORT||3000);
- const app=createApp({origin:process.env.PUBLIC_ORIGIN||process.env.RENDER_EXTERNAL_URL||`http://127.0.0.1:${port}`,secret:process.env.SESSION_SECRET,supabaseUrl:process.env.SUPABASE_URL,supabaseKey:process.env.SUPABASE_PUBLISHABLE_KEY,allowedEmails:(process.env.ALLOWED_EMAILS||'').split(',').filter(Boolean)});
+ const app=createApp({origin:process.env.PUBLIC_ORIGIN||process.env.RENDER_EXTERNAL_URL||`http://127.0.0.1:${port}`,secret:process.env.SESSION_SECRET,supabaseUrl:process.env.SUPABASE_URL,supabaseKey:process.env.SUPABASE_PUBLISHABLE_KEY,adminUserId:process.env.ADMIN_USER_ID,resetEmail:process.env.ADMIN_RESET_EMAIL,allowedEmails:(process.env.ALLOWED_EMAILS||'').split(',').filter(Boolean)});
  const server=http.createServer(app);server.listen(port,'0.0.0.0',()=>console.log('Cia Conecta disponível.'));
  process.on('SIGTERM',()=>{server.close(()=>process.exit(0));setTimeout(()=>process.exit(1),25000).unref()});
 }

@@ -4,11 +4,11 @@ import http from 'node:http';
 import {createApp,cookieCodec} from './server.mjs';
 const user={id:'11111111-1111-4111-8111-111111111111',email:'tester@example.com',email_confirmed_at:'2026-01-01'};
 const session={access_token:'valid-token',refresh_token:'valid-refresh',expires_at:Math.floor(Date.now()/1000)+3600};
-async function setup(t){
+async function setup(t,options={}){
  let calls=0;
  const c={auth:{signInWithPassword:async b=>{calls++;return b.password==='correct-test-password'?{data:{session,user},error:null}:{data:{},error:new Error('bad')}},getUser:async token=>token==='valid-token'?{data:{user},error:null}:{data:{},error:new Error('bad')},refreshSession:async()=>({data:{session},error:null}),updateUser:async()=>({error:null}),setSession:async()=>({error:null}),signOut:async()=>({error:null}),resetPasswordForEmail:async()=>({error:null})}};
- const config={origin:'https://portal.example',secret:'test-secret-not-for-production-123456789',supabaseUrl:'https://example.supabase.co',supabaseKey:'test-key',allowedEmails:['tester@example.com']};
- const server=http.createServer(createApp(config,{clientFactory:()=>c}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
+ const config={origin:'https://portal.example',secret:'test-secret-not-for-production-123456789',supabaseUrl:'https://example.supabase.co',supabaseKey:'test-key',allowedEmails:['tester@example.com'],...options.config};
+ const server=http.createServer(createApp(config,{clientFactory:()=>c,fetchImpl:options.fetchImpl}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
  const request=(path,options={})=>fetch('http://127.0.0.1:'+server.address().port+path,{redirect:'manual',...options});
  const login=async()=>{const r=await request('/auth/login',{method:'POST',headers:{origin:config.origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({email:user.email,password:'correct-test-password'})});return{r,cookie:r.headers.getSetCookie()[0].split(';')[0]}};
  return{request,login,calls:()=>calls,config};
@@ -30,4 +30,26 @@ test('password recovery accepts eight characters and rejects seven or mismatched
  assert.equal((await submit('Abcd12!')).status,400);
  assert.equal((await submit('Abcd123!','Different123!')).status,400);
  const ok=await submit('Abcd123!');assert.equal(ok.status,200);assert.match(await ok.text(),/Senha atualizada/);
+});
+
+test('administrative password reset denies ordinary and anonymous users',async t=>{
+ const s=await setup(t),{cookie}=await s.login();
+ assert.equal((await s.request('/administracao/keity')).status,303);
+ assert.equal((await s.request('/administracao/keity',{headers:{cookie}})).status,403);
+});
+test('owner reset requires own password, matching target password and provider confirmation',async t=>{
+ const sent=[];
+ const s=await setup(t,{config:{adminUserId:user.id,resetEmail:'colleague@example.com'},fetchImpl:async(url,opts)=>{sent.push({url,opts});return Response.json({success:true})}});
+ const {cookie}=await s.login();
+ const get=await s.request('/administracao/keity',{headers:{cookie}});
+ assert.equal(get.status,200);assert.match(await get.text(),/colleague@example.com/);
+ const post=(fields,origin=s.config.origin)=>s.request('/administracao/keity',{method:'POST',headers:{cookie,origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(fields)});
+ assert.equal((await post({password:'Abcd123!',confirmation:'Abcd123!',adminPassword:'correct-test-password'},'https://evil.example')).status,403);
+ assert.equal((await post({password:'short',confirmation:'short',adminPassword:'correct-test-password'})).status,400);
+ assert.equal((await post({password:'Abcd123!',confirmation:'Different123!',adminPassword:'correct-test-password'})).status,400);
+ assert.equal((await post({password:'Abcd123!',confirmation:'Abcd123!',adminPassword:'wrong'})).status,401);
+ assert.equal(sent.length,0);
+ const result=await post({password:'Abcd123!',confirmation:'Abcd123!',adminPassword:'correct-test-password'});
+ assert.equal(result.status,200);const html=await result.text();assert.match(html,/Senha atualizada/);assert.doesNotMatch(html,/Abcd123!/);
+ assert.equal(sent.length,1);assert.equal(JSON.parse(sent[0].opts.body).email,'colleague@example.com');assert.equal(JSON.parse(sent[0].opts.body).password,'Abcd123!');
 });
