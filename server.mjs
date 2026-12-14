@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {initialState,validateState,upgradeState} from './dist/engine.mjs';
 import {readFileSync} from 'node:fs';
 import {randomBytes,createCipheriv,createDecipheriv,createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
@@ -23,8 +24,9 @@ export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
  if(!secret||secret.length<32||!origin||!supabaseUrl||!supabaseKey)throw Error('Configuração de autenticação incompleta.');
  const secure=new URL(origin).protocol==='https:',codec=cookieCodec(secret),allowed=new Set(config.allowedEmails.map(x=>x.toLowerCase().trim()));
  if(!allowed.size)throw Error('Lista de acesso vazia.');
- const client=clientFactory||(()=>createClient(supabaseUrl,supabaseKey,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false,flowType:'implicit'},global:{fetch:(url,opts)=>fetchImpl(url,{...opts,signal:AbortSignal.timeout(15000)})}}));
+ const client=clientFactory||((accessToken)=>createClient(supabaseUrl,supabaseKey,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false,flowType:'implicit'},global:{...(accessToken?{headers:{Authorization:"Bearer "+accessToken}}:{}),fetch:(url,opts)=>fetchImpl(url,{...opts,signal:AbortSignal.timeout(15000)})}}));
  const portal=readFileSync(new URL('./views/portal.html',import.meta.url),'utf8'),price=readFileSync(new URL('./views/precos.html',import.meta.url),'utf8');
+ const schedule=readFileSync(new URL('./views/escalas.html',import.meta.url),'utf8');
  const buckets=new Map();
  const limit=key=>{const now=Date.now();for(const [k,v] of buckets)if(v.until<now)buckets.delete(k);const b=buckets.get(key)||{count:0,until:now+15*60*1000};b.count++;buckets.set(key,b);return b.count<=10&&buckets.size<10000};
  const cookies=req=>Object.fromEntries((req.headers.cookie||'').split(';').map(x=>{const i=x.indexOf('=');return i<0?['','']:[x.slice(0,i).trim(),x.slice(i+1)]}));
@@ -34,7 +36,7 @@ export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
  const clear=(res,name='cia_session')=>addCookie(res,cookie(name,'',0));
  const send=(res,status,html)=>{res.writeHead(status,{'Content-Type':'text/html; charset=utf-8'});res.end(html)};
  const redirect=(res,to)=>{res.writeHead(303,{Location:to});res.end()};
- async function body(req){let raw='';for await(const chunk of req){raw+=chunk;if(Buffer.byteLength(raw)>16384)throw Error('body_limit')}return req.headers['content-type']?.startsWith('application/json')?JSON.parse(raw):Object.fromEntries(new URLSearchParams(raw))}
+ async function body(req,maxBytes=16384){let raw='';for await(const chunk of req){raw+=chunk;if(Buffer.byteLength(raw)>maxBytes)throw Error('body_limit')}return req.headers['content-type']?.startsWith('application/json')?JSON.parse(raw):Object.fromEntries(new URLSearchParams(raw))}
  async function user(req,res,name='cia_session'){
   let s=codec.open(cookies(req)[name]);if(!s)return null;const c=client();
   if(s.expires_at*1000<Date.now()+30000){const {data,error}=await c.auth.refreshSession({refresh_token:s.refresh_token});if(error||!data.session){clear(res,name);return null}s={...s,...data.session};setSession(res,s,name,name==='cia_recovery'?600:8*3600)}
@@ -47,7 +49,7 @@ export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
   if(secure)res.setHeader('Strict-Transport-Security','max-age=31536000');
   try{
    const path=new URL(req.url,origin).pathname;
-   if(req.method==='POST'&&req.headers.origin!==origin)return send(res,403,page('Solicitação recusada','<h2>Solicitação recusada</h2><p>Abra este site diretamente para continuar.</p>'));
+   if(['POST','PUT','PATCH','DELETE'].includes(req.method)&&req.headers.origin!==origin)return send(res,403,page('Solicitação recusada','<h2>Solicitação recusada</h2><p>Abra este site diretamente para continuar.</p>'));
    if(req.method==='GET'&&path==='/healthz'){res.writeHead(200,{'Content-Type':'application/json'});return res.end('{"status":"ok"}')}
    if(req.method==='GET'&&path==='/login')return send(res,200,login());
    if(req.method==='GET'&&path==='/esqueci-senha')return send(res,200,recovery());
@@ -86,8 +88,41 @@ export function createApp(config,{clientFactory,fetchImpl=fetch}={}){
      await a.c.auth.signOut({scope:'local'});clear(res,'cia_recovery');clear(res);return send(res,200,login('Senha atualizada. Entre com sua nova senha.'));
     }
    }
-   const a=await user(req,res);if(!a)return redirect(res,'/login');
+   const a=await user(req,res);if(!a){if(path==='/api/planner'){res.writeHead(401,{'Content-Type':'application/json'});return res.end(JSON.stringify({error:'Entre no Cia Conecta para acessar as escalas.'}))}return redirect(res,'/login');}
 
+   if(path==='/api/planner'){
+    const json=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(value))};
+    try{
+     const db=client(a.s.access_token);
+     if(req.method==='GET'){
+      let r=await db.from('cia_planners').select('data,revision').eq('owner_id',a.u.id).maybeSingle();
+      if(r.error)throw r.error;
+      if(!r.data){
+       const inserted=await db.from('cia_planners').insert({owner_id:a.u.id,data:structuredClone(initialState),revision:1}).select('data,revision').single();
+       if(inserted.error?.code==='23505')r=await db.from('cia_planners').select('data,revision').eq('owner_id',a.u.id).single();else r=inserted;
+       if(r.error||!r.data)throw Error('load');
+      }
+      const next=upgradeState(r.data.data);
+      if(next!==r.data.data){
+       const changed=await db.from('cia_planners').update({data:next,revision:r.data.revision+1,updated_at:new Date().toISOString()}).eq('owner_id',a.u.id).eq('revision',r.data.revision).select('data,revision').maybeSingle();
+       if(changed.error)throw changed.error;
+       if(changed.data)return json(200,{...changed.data,configurationUpdated:true});
+       r=await db.from('cia_planners').select('data,revision').eq('owner_id',a.u.id).single();if(r.error)throw r.error;
+      }
+      return json(200,{...r.data,configurationUpdated:false});
+     }
+     if(req.method==='PUT'){
+      let b;try{b=await body(req,2*1024*1024);validateState(b.data);if(!Number.isSafeInteger(b.revision)||b.revision<1)throw Error('Versão inválida.')}catch{return json(400,{error:'Dados ou versão inválidos. Recarregue antes de salvar.'})}
+      const r=await db.from('cia_planners').update({data:b.data,revision:b.revision+1,updated_at:new Date().toISOString()}).eq('owner_id',a.u.id).eq('revision',b.revision).select('revision').maybeSingle();
+      if(r.error)throw r.error;if(!r.data)return json(409,{error:'O planejamento mudou em outra aba. Atualize antes de salvar.'});return json(200,r.data);
+     }
+     return json(405,{error:'Método não permitido.'});
+    }catch{return json(503,{error:'Não foi possível acessar as escalas. Tente novamente em instantes.'})}
+   }
+   if(req.method==='GET'&&path==='/sistemas/escalas')return send(res,200,schedule);
+   if(req.method==='GET'&&['/assets/escalas.js','/assets/escalas.css'].includes(path)){
+    res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':'text/css; charset=utf-8'});return res.end(readFileSync(new URL('./dist'+path,import.meta.url)));
+   }
    if(path==='/administracao/keity'){
     if(!config.adminUserId||a.u.id!==config.adminUserId||!config.resetEmail)return send(res,403,page('Acesso restrito','<h2>Acesso restrito</h2>'));
     if(req.method==='GET')return send(res,200,adminPassword(config.resetEmail));

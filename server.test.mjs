@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createApp,cookieCodec} from './server.mjs';
+import {initialState} from './dist/engine.mjs';
 const user={id:'11111111-1111-4111-8111-111111111111',email:'tester@example.com',email_confirmed_at:'2026-01-01'};
 const session={access_token:'valid-token',refresh_token:'valid-refresh',expires_at:Math.floor(Date.now()/1000)+3600};
 async function setup(t,options={}){
  let calls=0;
  const c={auth:{signInWithPassword:async b=>{calls++;return b.password==='correct-test-password'?{data:{session,user},error:null}:{data:{},error:new Error('bad')}},getUser:async token=>token==='valid-token'?{data:{user},error:null}:{data:{},error:new Error('bad')},refreshSession:async()=>({data:{session},error:null}),updateUser:async()=>({error:null}),setSession:async()=>({error:null}),signOut:async()=>({error:null}),resetPasswordForEmail:async()=>({error:null})}};
  const config={origin:'https://portal.example',secret:'test-secret-not-for-production-123456789',supabaseUrl:'https://example.supabase.co',supabaseKey:'test-key',allowedEmails:['tester@example.com'],...options.config};
- const server=http.createServer(createApp(config,{clientFactory:()=>c,fetchImpl:options.fetchImpl}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
+ const server=http.createServer(createApp(config,{clientFactory:token=>{if(options.onToken)options.onToken(token);return {...c,...(options.db?{from:()=>options.db()}:{} )}},fetchImpl:options.fetchImpl}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
  const request=(path,options={})=>fetch('http://127.0.0.1:'+server.address().port+path,{redirect:'manual',...options});
  const login=async()=>{const r=await request('/auth/login',{method:'POST',headers:{origin:config.origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({email:user.email,password:'correct-test-password'})});return{r,cookie:r.headers.getSetCookie()[0].split(';')[0]}};
  return{request,login,calls:()=>calls,config};
@@ -52,4 +53,28 @@ test('owner reset requires own password, matching target password and provider c
  const result=await post({password:'Abcd123!',confirmation:'Abcd123!',adminPassword:'correct-test-password'});
  assert.equal(result.status,200);const html=await result.text();assert.match(html,/Senha atualizada/);assert.doesNotMatch(html,/Abcd123!/);
  assert.equal(sent.length,1);assert.equal(JSON.parse(sent[0].opts.body).email,'colleague@example.com');assert.equal(JSON.parse(sent[0].opts.body).password,'Abcd123!');
+});
+
+test('same portal session opens protected schedule and its assets without another login',async t=>{
+ const s=await setup(t),{cookie}=await s.login();
+ for(const path of ['/sistemas/escalas','/assets/escalas.js','/assets/escalas.css']){
+  const anonymous=await s.request(path);assert.equal(anonymous.status,303);assert.equal(anonymous.headers.get('location'),'/login');
+  const allowed=await s.request(path,{headers:{cookie}});assert.equal(allowed.status,200);assert.equal(allowed.headers.get('cache-control'),'no-store');
+ }
+ const portal=await s.request('/',{headers:{cookie}});assert.match(await portal.text(),/\/sistemas\/escalas/);
+ const anonApi=await s.request('/api/planner');assert.equal(anonApi.status,401);assert.match(anonApi.headers.get('content-type'),/json/);
+ const cross=await s.request('/api/planner',{method:'PUT',headers:{cookie,origin:'https://evil.example'},body:'{}'});assert.equal(cross.status,403);
+});
+test('planner uses verified user token, saves revisions and rejects stale or invalid changes',async t=>{
+ let saved={data:structuredClone(initialState),revision:1};const owners=[],tokens=[];
+ function db(){let update=null;const filters={};const q={select(){return q},eq(k,v){filters[k]=v;if(k==='owner_id')owners.push(v);return q},update(v){update=v;return q},async maybeSingle(){if(update){if(filters.revision!==saved.revision)return {data:null,error:null};saved={data:update.data,revision:update.revision}}return {data:structuredClone(saved),error:null}}};return q}
+ const s=await setup(t,{db,onToken:v=>{if(v)tokens.push(v)}}),{cookie}=await s.login();
+ const loaded=await s.request('/api/planner',{headers:{cookie}});assert.equal(loaded.status,200);assert.equal((await loaded.json()).revision,1);
+ const put=(data,revision)=>s.request('/api/planner',{method:'PUT',headers:{cookie,origin:s.config.origin,'content-type':'application/json'},body:JSON.stringify({data,revision})});
+ assert.equal((await put({},1)).status,400);
+ const changed=structuredClone(initialState);changed.employees[0].name='Updated tester';
+ const result=await put(changed,1);assert.equal(result.status,200);assert.equal((await result.json()).revision,2);
+ assert.equal((await put(changed,1)).status,409);
+ const reloaded=await s.request('/api/planner',{headers:{cookie}});assert.equal((await reloaded.json()).data.employees[0].name,'Updated tester');
+ assert.ok(owners.every(id=>id===user.id));assert.ok(tokens.length>=3);assert.ok(tokens.every(v=>v==='valid-token'));
 });
