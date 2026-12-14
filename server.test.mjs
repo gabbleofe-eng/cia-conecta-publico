@@ -6,7 +6,7 @@ const user={id:'11111111-1111-4111-8111-111111111111',email:'tester@example.com'
 const session={access_token:'valid-token',refresh_token:'valid-refresh',expires_at:Math.floor(Date.now()/1000)+3600};
 async function setup(t){
  let calls=0;
- const c={auth:{signInWithPassword:async b=>{calls++;return b.password==='correct-test-password'?{data:{session,user},error:null}:{data:{},error:new Error('bad')}},getUser:async token=>token==='valid-token'?{data:{user},error:null}:{data:{},error:new Error('bad')},refreshSession:async()=>({data:{session},error:null}),setSession:async()=>({error:null}),signOut:async()=>({error:null}),resetPasswordForEmail:async()=>({error:null})}};
+ const c={auth:{signInWithPassword:async b=>{calls++;return b.password==='correct-test-password'?{data:{session,user},error:null}:{data:{},error:new Error('bad')}},getUser:async token=>token==='valid-token'?{data:{user},error:null}:{data:{},error:new Error('bad')},refreshSession:async()=>({data:{session},error:null}),updateUser:async()=>({error:null}),setSession:async()=>({error:null}),signOut:async()=>({error:null}),resetPasswordForEmail:async()=>({error:null})}};
  const config={origin:'https://portal.example',secret:'test-secret-not-for-production-123456789',supabaseUrl:'https://example.supabase.co',supabaseKey:'test-key',allowedEmails:['tester@example.com']};
  const server=http.createServer(createApp(config,{clientFactory:()=>c}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
  const request=(path,options={})=>fetch('http://127.0.0.1:'+server.address().port+path,{redirect:'manual',...options});
@@ -21,3 +21,13 @@ test('logout clears browser credentials',async t=>{const s=await setup(t),{cooki
 test('recovery token must be verified by provider',async t=>{const s=await setup(t);const r=await s.request('/auth/recovery-session',{method:'POST',headers:{origin:s.config.origin,'content-type':'application/json'},body:JSON.stringify({access_token:'forged',refresh_token:'forged'})});assert.equal(r.status,401);assert.equal(r.headers.get('set-cookie'),null)});
 
 test('auth pages preserve same-origin form metadata without leaking cross-site referrers',async t=>{const s=await setup(t);for(const path of ['/login','/esqueci-senha']){const r=await s.request(path);assert.equal(r.headers.get('referrer-policy'),'same-origin')}const r=await s.request('/auth/recover',{method:'POST',headers:{origin:'null','content-type':'application/x-www-form-urlencoded'},body:'email=tester%40example.com'});assert.equal(r.status,403)});
+
+test('password recovery accepts eight characters and rejects seven or mismatched confirmation',async t=>{
+ const s=await setup(t),cookie='cia_recovery='+cookieCodec(s.config.secret).seal({...session,until:Date.now()+600000});
+ const screen=await s.request('/nova-senha',{headers:{cookie}});
+ const html=await screen.text();assert.match(html,/minlength="8"/);assert.match(html,/pelo menos 8 caracteres/);assert.doesNotMatch(html,/minlength="12"/);
+ const submit=(password,confirmation=password)=>s.request('/auth/password',{method:'POST',headers:{cookie,origin:s.config.origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({password,confirmation})});
+ assert.equal((await submit('Abcd12!')).status,400);
+ assert.equal((await submit('Abcd123!','Different123!')).status,400);
+ const ok=await submit('Abcd123!');assert.equal(ok.status,200);assert.match(await ok.text(),/Senha atualizada/);
+});
